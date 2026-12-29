@@ -45,8 +45,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import com.hebo.codex.util.isActiveWriterConflict
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -88,6 +91,9 @@ data class ChatUiState(
     val queueOperationId: String? = null,
     val queueFeedback: String? = null,
     val terminatingBackgroundProcessIds: Set<String> = emptySet(),
+    val syncFailed: Boolean = false,
+    val restoring: Boolean = false,
+    val readerStillBusy: Boolean = false,
     val forkRequest: ForkRequest? = null,
     val screenError: UserFacingError? = null,
 )
@@ -118,6 +124,7 @@ class ChatViewModel(
     val state: StateFlow<ChatUiState> = mutableState
     val events = mutableEvents.receiveAsFlow()
     private var draftInitialized = false
+    private val readerOwner = Any()
     private var conversationJob: Job? = null
     private var conversationReady: CompletableDeferred<Unit>? = null
     private var subAgentsJob: Job? = null
@@ -155,17 +162,30 @@ class ChatViewModel(
         }
     }
 
-    fun resumeConversation() {
+    fun tryRestore() {
+        val current = state.value
+        if (current.conversation?.externalReadOnly != true || current.conversation.canAcceptDirectInput == false ||
+            current.restoring ||
+            current.connectionStatus !is ConnectionStatus.Connected
+        ) return
+        pauseConversation()
+        resumeConversation(restore = true)
+    }
+
+    fun resumeConversation(restore: Boolean = false) {
         if (conversationJob != null) return
-        mutableState.update { it.copy(isLoading = it.conversation == null, openFailure = null) }
+        mutableState.update {
+            it.copy(
+                isLoading = it.conversation == null,
+                openFailure = null,
+                restoring = restore,
+                readerStillBusy = false,
+                syncFailed = false,
+            )
+        }
         val ready = CompletableDeferred<Unit>()
         conversationReady = ready
         loadModels()
-        subAgentsJob = viewModelScope.launch {
-            repository.observeSubAgents(serverId, threadId).collectLatest { value ->
-                mutableState.update { it.copy(subAgents = value) }
-            }
-        }
         conversationJob = viewModelScope.launch {
             val restoredResult = if (draftInitialized) {
                 Result.success<ConversationDraft?>(null)
@@ -174,11 +194,37 @@ class ChatViewModel(
             }
             var conversationOpened = false
             try {
-                val conversation = repository.openConversation(serverId, threadId)
-                conversationOpened = true
+                val cached = repository.attachReader(serverId, threadId, readerOwner)
+                if (cached == null && state.value.conversation?.externalReadOnly == true) {
+                    // A different page regained write access, or the server endpoint was edited.
+                    mutableState.update { it.copy(conversation = null, isLoading = true, goal = null) }
+                }
+                val conversation = if (cached != null && !restore) {
+                    cached
+                } else {
+                    try {
+                        repository.openConversation(serverId, threadId).also {
+                            conversationOpened = true
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Throwable) {
+                        when {
+                            cached != null -> {
+                                if (error.isActiveWriterConflict()) {
+                                    mutableState.update { it.copy(readerStillBusy = true) }
+                                } else showError(error)
+                                cached
+                            }
+                            error.isActiveWriterConflict() -> repository.openReader(serverId, threadId, readerOwner)
+                            else -> throw error
+                        }
+                    }
+                }
+                val justOpenedReader = !conversationOpened && cached == null
                 ready.complete(Unit)
-                conversation.collectLatest { value ->
-                    val initialDraft = if (draftInitialized) {
+                fun display(value: ConversationState) {
+                    val initialDraft = if (draftInitialized || value.externalReadOnly) {
                         null
                     } else {
                         draftInitialized = true
@@ -188,6 +234,7 @@ class ChatViewModel(
                     mutableState.update {
                         it.copy(
                             conversation = value,
+                            restoring = false,
                             goal = if (value.goalLoaded) value.goal else it.goal,
                             draft = initialDraft ?: it.draft,
                             isLoading = false,
@@ -197,6 +244,30 @@ class ChatViewModel(
                         )
                     }
                 }
+                val readOnly = if (conversationOpened) {
+                    subAgentsJob = launch {
+                        repository.observeSubAgents(serverId, threadId).collectLatest { value ->
+                            mutableState.update { it.copy(subAgents = value) }
+                        }
+                    }
+                    conversation.takeWhile { !it.externalReadOnly }.collectLatest { display(it) }
+                    // A reconnect can discover that a different client now owns this thread.
+                    subAgentsJob?.cancel()
+                    subAgentsJob = null
+                    repository.releaseConversation(serverId, threadId)
+                    conversationOpened = false
+                    checkNotNull(repository.attachReader(serverId, threadId, readerOwner, conversation.value))
+                } else conversation
+
+                launch {
+                    if (justOpenedReader) delay(5_000)
+                    while (true) {
+                        val result = runSuspendCatching { repository.refreshReader(serverId, threadId) }
+                        mutableState.update { it.copy(syncFailed = result.isFailure) }
+                        delay(5_000)
+                    }
+                }
+                readOnly.collectLatest { display(it) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -234,6 +305,10 @@ class ChatViewModel(
     fun loadOlderTurns() = requestOlderTurns(retry = false)
 
     fun retryOlderTurns() = requestOlderTurns(retry = true)
+
+    fun onOpenTurnDetails(turnId: String) {
+        repository.invalidateUnfinishedDetails(serverId, threadId, turnId)
+    }
 
     fun loadTurnDetails(turnId: String) = requestTurnDetails(turnId, retry = false)
 
@@ -459,6 +534,7 @@ class ChatViewModel(
     }
 
     fun interrupt() {
+        if (state.value.conversation?.externalReadOnly == true) return
         viewModelScope.launch {
             runSuspendCatching { repository.interrupt(serverId, threadId) }
                 .onFailure(::showError)
@@ -466,6 +542,7 @@ class ChatViewModel(
     }
 
     fun terminateBackgroundCommand(processId: String) {
+        if (state.value.conversation?.externalReadOnly == true) return
         val current = mutableState.value
         if (processId in current.terminatingBackgroundProcessIds) return
         mutableState.update {
@@ -525,6 +602,7 @@ class ChatViewModel(
     }
 
     fun rename(name: String) {
+        if (state.value.conversation?.externalReadOnly == true) return
         viewModelScope.launch {
             runSuspendCatching {
                 repository.renameConversation(serverId, threadId, name)
@@ -538,11 +616,13 @@ class ChatViewModel(
         val current = mutableState.value
         if (current.forkRequest != null) return
         val conversation = current.conversation ?: return
+        if (conversation.externalReadOnly && lastTurnId == null) return
         val turn = lastTurnId?.let { requestedTurnId ->
-            requireNotNull(
-                buildForkTurns(conversation.history.turns, conversation.activeTurnId)
-                    .firstOrNull { it.turnId == requestedTurnId },
-            ) { appText(R.string.format_cannot_fork_incomplete_or_missing_turn, requestedTurnId) }
+            buildForkTurns(conversation.history.turns, conversation.activeTurnId, conversation.externalReadOnly)
+                .firstOrNull { it.turnId == requestedTurnId }
+                ?: return showError(
+                    IllegalArgumentException(appText(R.string.format_cannot_fork_incomplete_or_missing_turn, requestedTurnId)),
+                )
         }
         val announcement = forkAnnouncement(conversation.title, turn)
         mutableState.update { it.copy(forkRequest = ForkRequest(lastTurnId)) }
@@ -712,6 +792,7 @@ class ChatViewModel(
 
     override fun onCleared() {
         pauseConversation()
+        repository.closeReader(serverId, threadId, readerOwner)
         flushDraft()
     }
 

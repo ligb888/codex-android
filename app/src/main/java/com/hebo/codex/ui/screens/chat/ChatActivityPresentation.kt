@@ -122,7 +122,10 @@ import com.hebo.codex.ui.components.UserFacingErrorDialog
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun TurnActivityCard(onOpenDetails: () -> Unit) {
+internal fun TurnActivityCard(
+    indicator: TurnActivityIndicator?,
+    onOpenDetails: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -131,8 +134,20 @@ internal fun TurnActivityCard(onOpenDetails: () -> Unit) {
             .padding(horizontal = 4.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (indicator != null) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                strokeWidth = 2.dp,
+            )
+            Spacer(Modifier.width(8.dp))
+        }
         Text(
-            text = appText(R.string.label_view_activity),
+            text = when (indicator) {
+                TurnActivityIndicator.WORKING -> appText(R.string.label_working_alt)
+                TurnActivityIndicator.ANSWERING -> appText(R.string.label_answering)
+                null -> appText(R.string.label_view_activity)
+            },
             modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -336,6 +351,7 @@ internal fun ConversationItem.activityStatus(
 internal fun ActivityDetailsSheet(
     turnId: String,
     turnStatus: ConversationTurnStatus,
+    unconfirmedEnd: Boolean,
     turnError: UserFacingError?,
     detailsState: TurnDetailsState,
     items: List<ConversationItem>,
@@ -508,6 +524,7 @@ internal fun ActivityDetailsSheet(
             }
             ActivityTurnStatusBar(
                 turnStatus = turnStatus,
+                unconfirmedEnd = unconfirmedEnd,
                 turnError = turnError,
                 onViewAnswer = if (onViewAnswer == null) null else {
                     {
@@ -526,6 +543,7 @@ internal fun ActivityDetailsSheet(
 @Composable
 private fun ActivityTurnStatusBar(
     turnStatus: ConversationTurnStatus,
+    unconfirmedEnd: Boolean,
     turnError: UserFacingError?,
     onViewAnswer: (() -> Unit)?,
 ) {
@@ -535,7 +553,9 @@ private fun ActivityTurnStatusBar(
     val (label, icon) = when (turnStatus) {
         ConversationTurnStatus.IN_PROGRESS -> appText(R.string.label_working) to Icons.Rounded.HourglassTop
         ConversationTurnStatus.COMPLETED -> appText(R.string.label_turn_complete) to Icons.Rounded.Check
-        ConversationTurnStatus.INTERRUPTED -> appText(R.string.label_interrupted) to Icons.Rounded.Block
+        ConversationTurnStatus.INTERRUPTED -> if (unconfirmedEnd) {
+            appText(R.string.reader_unconfirmed) to Icons.Rounded.HourglassTop
+        } else appText(R.string.label_interrupted) to Icons.Rounded.Block
         ConversationTurnStatus.FAILED -> appText(R.string.label_execution_failed) to Icons.Rounded.ErrorOutline
     }
     Column(Modifier.fillMaxWidth()) {

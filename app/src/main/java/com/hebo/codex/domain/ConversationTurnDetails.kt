@@ -22,6 +22,32 @@ internal suspend fun loadResumedTurns(
     }.asReversed()
 }
 
+// A new summary can invalidate an in-flight read. The old response is discarded by
+// loadTurnDetails, so the same job must fetch the replacement instead of losing the request.
+internal suspend fun MutableStateFlow<ConversationState>.loadCurrentTurnDetails(
+    turnId: String,
+    loadItems: suspend () -> List<ConversationItem>,
+) {
+    loadTurnDetails(turnId, loadItems)
+    val current = value
+    if (current.externalReadOnly &&
+        current.history.turns.singleOrNull { it.id == turnId }?.detailsState == TurnDetailsState.Unloaded
+    ) {
+        // At most one retry: a slow connection can lose several races with the summary poll.
+        loadTurnDetails(turnId, loadItems)
+    }
+}
+
+internal fun MutableStateFlow<ConversationState>.invalidateUnfinishedDetails(turnId: String) {
+    update { state ->
+        val last = state.history.turns.lastOrNull()
+        if (!state.externalReadOnly || last?.id != turnId || last.detailsState != TurnDetailsState.Loaded ||
+            last.status == ConversationTurnStatus.COMPLETED || last.status == ConversationTurnStatus.FAILED ||
+            last.endTime == TurnEndTime.RECORDED
+        ) state else state.updateTurn(turnId) { it.copy(detailsState = TurnDetailsState.Unloaded) }
+    }
+}
+
 internal suspend fun MutableStateFlow<ConversationState>.loadTurnDetails(
     turnId: String,
     loadItems: suspend () -> List<ConversationItem>,

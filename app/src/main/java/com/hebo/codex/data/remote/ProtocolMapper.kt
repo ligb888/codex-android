@@ -38,6 +38,7 @@ import com.hebo.codex.domain.ThreadActiveFlag
 import com.hebo.codex.domain.ThreadSummary
 import com.hebo.codex.domain.TokenUsage
 import com.hebo.codex.domain.TokenUsageBreakdown
+import com.hebo.codex.domain.TurnEndTime
 import com.hebo.codex.domain.TurnDetailsState
 import com.hebo.codex.domain.ActiveTurnPlan
 import com.hebo.codex.domain.TurnPlanStep
@@ -236,6 +237,12 @@ object ProtocolMapper {
                 items = turn.requiredArray("items").map { conversationItem(it.jsonObject, turnId) },
                 detailsState = TurnDetailsState.Unloaded,
                 error = turn.turnError(),
+                // Missing fields on older servers are not evidence of an unfinished turn.
+                endTime = when (turn["completedAt"]) {
+                    null -> TurnEndTime.UNKNOWN
+                    JsonNull -> TurnEndTime.UNSET
+                    else -> TurnEndTime.RECORDED
+                },
             )
         },
         nextCursor = optionalString("nextCursor"),

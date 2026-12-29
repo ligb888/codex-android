@@ -1399,6 +1399,7 @@
     <string name="label_what_would_you_like_to_do">"What would you like to do?"</string>
     <string name="label_withdrawal_unconfirmed_refresh_the_queue_first">"Withdrawal unconfirmed. Refresh the queue first."</string>
     <string name="label_working">"Working"</string>
+    <string name="label_answering">"Answering…"</string>
     <string name="label_working_alt">"Working…"</string>
     <string name="label_working_directory_override_optional">"Working directory override (optional)"</string>
     <string name="label_write">"Write"</string>
@@ -1420,4 +1421,14 @@
     <string name="dark_mode">Dark</string>
     <string name="task_preferences">The model and reasoning effort will be remembered for new tasks on this server.</string>
     <string name="effort_auto">Default effort</string>
+    <string name="reader_title">Read only</string>
+    <string name="reader_sync">Messages update automatically.</string>
+    <string name="reader_retry">Could not update messages. Retrying…</string>
+    <string name="reader_resume">Continue here</string>
+    <string name="reader_restoring">Opening this chat for replies…</string>
+    <string name="reader_busy">Close this chat on the other device or app, then try again.</string>
+    <string name="reader_offline">Connection lost</string>
+    <string name="reader_offline_hint">Messages will update after reconnection.</string>
+    <string name="reader_fork_hint">To start a separate chat, select “Continue from here” below a completed reply.</string>
+    <string name="reader_unconfirmed">Completion unconfirmed</string>
 </resources>

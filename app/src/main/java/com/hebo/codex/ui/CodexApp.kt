@@ -113,6 +113,7 @@ fun CodexApp(
         factory = HomeViewModel.factory(repository, draftRepository),
     )
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
+    val readOnlyThreads by repository.readOnlyThreads.collectAsStateWithLifecycle()
     val quickPhraseViewModel: QuickPhraseViewModel = viewModel(
         factory = QuickPhraseViewModel.factory(quickPhraseRepository),
     )
@@ -244,6 +245,8 @@ fun CodexApp(
                 recentThreads = homeState.recentThreads,
                 drafts = homeState.activeDrafts,
                 threadAttention = homeState.threadAttention,
+                readOnlyThreadIds = readOnlyThreads.filter { it.serverId == homeState.activeServerId }
+                    .mapTo(mutableSetOf()) { it.threadId },
                 searchTerm = homeState.searchTerm,
                 showArchived = homeState.showArchived,
                 isLoading = homeState.isLoading,
