@@ -152,6 +152,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.hebo.codex.R
+import com.hebo.codex.domain.TurnEndTime
 import com.hebo.codex.domain.ActivityStatus
 import com.hebo.codex.domain.AgentMessagePhase
 import com.hebo.codex.domain.isAsyncQuestion
@@ -320,10 +321,11 @@ fun ChatScreen(
     val conversationRows = remember(conversation?.history?.turns) {
         buildConversationRows(conversation?.history?.turns.orEmpty())
     }
-    val forkTurns = remember(conversation?.history?.turns, conversation?.activeTurnId) {
+    val forkTurns = remember(conversation?.history?.turns, conversation?.activeTurnId, conversation?.externalReadOnly) {
         buildForkTurns(
             turns = conversation?.history?.turns.orEmpty(),
             activeTurnId = conversation?.activeTurnId,
+            completedOnly = conversation?.externalReadOnly == true,
         )
     }
     val forkTurnsById = remember(forkTurns) { forkTurns.associateBy(ForkTurn::turnId) }
@@ -582,7 +584,13 @@ fun ChatScreen(
                                     onAsyncReply = viewModel::replyToAsyncQuestion,
                                 )
                                 is ConversationRow.TurnActivity -> TurnActivityCard(
+                                    indicator = conversation.activityIndicator(
+                                        turnId = row.turnId,
+                                        connected = state.connectionStatus is ConnectionStatus.Connected,
+                                        syncFailed = state.syncFailed,
+                                    ),
                                     onOpenDetails = {
+                                        viewModel.onOpenTurnDetails(row.turnId)
                                         activityDetailsTurnId = row.turnId
                                     },
                                 )
@@ -655,7 +663,7 @@ fun ChatScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    if (conversation.isViewOnly) appText(R.string.label_controlled_by_the_parent_conversation) else appText(R.string.label_subagent_conversation),
+                                    if (conversation.canAcceptDirectInput == false) appText(R.string.label_controlled_by_the_parent_conversation) else appText(R.string.label_subagent_conversation),
                                     modifier = Modifier.weight(1f),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -665,7 +673,40 @@ fun ChatScreen(
                                 }
                             }
                         }
-                        if (conversation.isViewOnly && conversation.parentThreadId == null) {
+                        if (conversation.externalReadOnly) {
+                            val online = state.connectionStatus is ConnectionStatus.Connected
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        stringResource(if (online) R.string.reader_title else R.string.reader_offline),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        stringResource(
+                                            when {
+                                                !online -> R.string.reader_offline_hint
+                                                state.restoring -> R.string.reader_restoring
+                                                state.syncFailed -> R.string.reader_retry
+                                                state.readerStillBusy -> R.string.reader_busy
+                                                else -> R.string.reader_sync
+                                            },
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (conversation.canAcceptDirectInput != false) {
+                                    TextButton(onClick = viewModel::tryRestore, enabled = online && !state.restoring) {
+                                        if (state.restoring && online) {
+                                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        } else Text(stringResource(R.string.reader_resume))
+                                    }
+                                }
+                            }
+                        } else if (conversation.isViewOnly && conversation.parentThreadId == null) {
                             Text(
                                 appText(R.string.label_read_only_conversation),
                                 modifier = Modifier.padding(16.dp),
@@ -673,24 +714,26 @@ fun ChatScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        ConversationAccessoryPanels(
-                            conversation = if (conversation.goalLoaded) conversation else conversation.copy(goal = state.goal),
-                            state = state,
-                            onRetrySubAgents = viewModel::refreshSubAgents,
-                            onRetryQueue = viewModel::refreshRuntimeQueue,
-                            onOpenConversation = onOpenRelatedConversation,
-                            onTerminateCommand = viewModel::terminateBackgroundCommand,
-                            onWithdrawQueue = viewModel::withdrawQueuedInput,
-                            onLocateQuestion = {
-                                val question = conversation.history.recentAsyncQuestion()
-                                val index = conversationRows.indexOfFirst { row ->
-                                    row is ConversationRow.Item && row.item.id == question?.id && row.turnId == question.turnId
-                                }
-                                if (index >= 0) scrollScope.launch {
-                                    pagingController.locateItem(index + if (historyPaging != null) 1 else 0)
-                                }
-                            },
-                        )
+                        if (!conversation.externalReadOnly) {
+                            ConversationAccessoryPanels(
+                                conversation = if (conversation.goalLoaded) conversation else conversation.copy(goal = state.goal),
+                                state = state,
+                                onRetrySubAgents = viewModel::refreshSubAgents,
+                                onRetryQueue = viewModel::refreshRuntimeQueue,
+                                onOpenConversation = onOpenRelatedConversation,
+                                onTerminateCommand = viewModel::terminateBackgroundCommand,
+                                onWithdrawQueue = viewModel::withdrawQueuedInput,
+                                onLocateQuestion = {
+                                    val question = conversation.history.recentAsyncQuestion()
+                                    val index = conversationRows.indexOfFirst { row ->
+                                        row is ConversationRow.Item && row.item.id == question?.id && row.turnId == question.turnId
+                                    }
+                                    if (index >= 0) scrollScope.launch {
+                                        pagingController.locateItem(index + if (historyPaging != null) 1 else 0)
+                                    }
+                                },
+                            )
+                        }
                         if (!conversation.isViewOnly) {
                             ConversationComposer(
                                 imageLoader = imageLoader,
@@ -836,6 +879,7 @@ fun ChatScreen(
         ActivityDetailsSheet(
             turnId = turn.id,
             turnStatus = turn.status,
+            unconfirmedEnd = conversation.externalReadOnly && turn.endTime != TurnEndTime.RECORDED,
             turnError = turn.error,
             detailsState = turn.detailsState,
             items = details.items,
@@ -1144,22 +1188,24 @@ internal fun ConversationFloatingHeader(
                                         },
                                     )
                                 }
-                                ChatActionMenuItem(
-                                    text = appText(R.string.label_rename),
-                                    icon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
-                                    onClick = {
-                                        actionsExpanded = false
-                                        actions.onRename()
-                                    },
-                                )
-                                ChatActionMenuItem(
-                                    text = appText(R.string.label_fork_conversation),
-                                    icon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, contentDescription = null) },
-                                    onClick = {
-                                        actionsExpanded = false
-                                        actions.onFork()
-                                    },
-                                )
+                                if (conversation?.externalReadOnly != true) {
+                                    ChatActionMenuItem(
+                                        text = appText(R.string.label_rename),
+                                        icon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                        onClick = {
+                                            actionsExpanded = false
+                                            actions.onRename()
+                                        },
+                                    )
+                                    ChatActionMenuItem(
+                                        text = appText(R.string.label_fork_conversation),
+                                        icon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, contentDescription = null) },
+                                        onClick = {
+                                            actionsExpanded = false
+                                            actions.onFork()
+                                        },
+                                    )
+                                }
                                 if (conversation?.isViewOnly != true) {
                                     ChatActionMenuItem(
                                         text = appText(R.string.label_manage_goal),

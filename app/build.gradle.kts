@@ -1,3 +1,7 @@
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -6,6 +10,12 @@ plugins {
     alias(libs.plugins.room)
 }
 
+// Track the date as a configuration input so cached builds also roll over at midnight.
+abstract class BuildDate : ValueSource<String, ValueSourceParameters.None> {
+    override fun obtain(): String = LocalDate.now().format(DateTimeFormatter.ofPattern("yyMMdd", Locale.ROOT))
+}
+
+val buildDate = providers.of(BuildDate::class) {}
 val releaseSigningEnabled = providers.gradleProperty("releaseSigning").orNull == "true"
 
 fun requiredSigningEnvironmentVariable(name: String): String =
@@ -20,8 +30,8 @@ android {
         applicationId = "com.hebo.codex"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "0.1.6.261217"
+        versionCode = 9
+        versionName = "0.1.6.${buildDate.get()}"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

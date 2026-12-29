@@ -22,6 +22,7 @@ import com.hebo.codex.data.remote.optionalString
 import com.hebo.codex.data.remote.requiredArray
 import com.hebo.codex.data.remote.requiredObject
 import com.hebo.codex.data.remote.requiredString
+import com.hebo.codex.util.isActiveWriterConflict
 import com.hebo.codex.util.runSuspendCatching
 import com.hebo.codex.util.toUserFacingError
 import kotlinx.coroutines.CancellationException
@@ -70,6 +71,9 @@ class CodexRepository(
     private val notifyConversation: (ConversationNotification) -> Unit = {},
 ) {
     private val conversationMutex = Mutex()
+    // External readers must never participate in automatic thread/resume on reconnect.
+    private val readers = ReadOnlySessions<ConversationKey>()
+    internal val readOnlyThreads = readers.keys
     private val conversations = ConcurrentHashMap<ConversationKey, MutableStateFlow<ConversationState>>()
     private val conversationLeases = ConversationLeaseRegistry<ConversationKey>()
     private val pendingResumeGoalSnapshots = ConcurrentHashMap.newKeySet<ConversationKey>()
@@ -197,6 +201,13 @@ class CodexRepository(
             .forEach { (_, conversation) ->
                 conversation.updateState { state -> state.copy(serverName = profile.name) }
             }
+        readers.keys.value.filter { it.serverId == serverId }.forEach { key ->
+            if (current.webSocketUrl != profile.webSocketUrl) {
+                readers.remove(key)
+            } else {
+                readers[key]?.updateState { it.copy(serverName = profile.name) }
+            }
+        }
         applicationScope.launch {
             runSuspendCatching { connect(serverId) }
                 .onSuccess { bumpThreadRevision(serverId) }
@@ -239,6 +250,7 @@ class CodexRepository(
         connections.close(serverId)
         clearConnectionState(serverId)
         conversations.keys.filter { it.serverId == serverId }.forEach { conversations.remove(it) }
+        readers.keys.value.filter { it.serverId == serverId }.forEach(readers::remove)
         pendingItemUpdates.keys.removeIf { it.serverId == serverId }
         conversationEventBuffers.keys.removeIf { it.serverId == serverId }
         backgroundTerminalRefreshBuffers.keys.removeIf { it.serverId == serverId }
@@ -472,7 +484,12 @@ class CodexRepository(
             try {
                 val existing = conversations[key]
                 if (existing != null) {
-                    refreshConversation(key, existing)
+                    try {
+                        refreshConversation(key, existing)
+                    } catch (error: Throwable) {
+                        if (error.isActiveWriterConflict()) conversations.remove(key, existing)
+                        throw error
+                    }
                     existing
                 } else {
                     val profile = awaitServer(serverId)
@@ -499,14 +516,55 @@ class CodexRepository(
                 throw error
             }
         }
+        readers.remove(key)
         markThreadViewed(serverId, threadId)
         requestRuntimeQueueRefresh(key)
         return conversation
     }
 
+    internal fun attachReader(
+        serverId: String,
+        threadId: String,
+        owner: Any,
+        initial: ConversationState? = null,
+    ) = readers.attach(ConversationKey(serverId, threadId), owner, initial)
+
+    internal suspend fun openReader(serverId: String, threadId: String, owner: Any): StateFlow<ConversationState> {
+        val key = ConversationKey(serverId, threadId)
+        val api = api(serverId)
+        val metadata = ProtocolMapper.threadMetadata(api.readThread(threadId))
+        val page = ProtocolMapper.threadTurnPage(api.listThreadTurns(threadId))
+        val snapshot = metadata.copy(turns = page.data.asReversed(), olderTurnsCursor = page.nextCursor)
+        val state = snapshot.toConversationState(awaitServer(serverId))
+            .asExternalReader()
+        return checkNotNull(readers.attach(key, owner, state))
+    }
+
+    internal fun closeReader(serverId: String, threadId: String, owner: Any) {
+        val key = ConversationKey(serverId, threadId)
+        if (readers.detach(key, owner)) historyPagingMutexes.remove(key)
+    }
+
+    internal suspend fun refreshReader(serverId: String, threadId: String) {
+        val state = checkNotNull(readers[ConversationKey(serverId, threadId)])
+        val api = api(serverId, retryFailed = true)
+        state.refreshReadOnlyHistory { cursor ->
+            val page = ProtocolMapper.threadTurnPage(
+                api.listThreadTurns(threadId, cursor, limit = if (cursor == null) 3 else 20),
+            )
+            page.data to page.nextCursor
+        }
+    }
+
+    private fun checkWritable(serverId: String, threadId: String) {
+        require(readers[ConversationKey(serverId, threadId)] == null) {
+            appText(R.string.label_read_only_conversation)
+        }
+    }
+
     suspend fun loadOlderConversationTurns(serverId: String, threadId: String): Boolean {
         val key = ConversationKey(serverId, threadId)
-        val state = requireConversation(serverId, threadId)
+        val state = readers[key] ?: requireConversation(serverId, threadId)
         val pagingMutex = historyPagingMutexes.computeIfAbsent(key) { Mutex() }
         return pagingMutex.withLock {
             val cursor = state.value.history.olderTurnsCursor ?: return@withLock false
@@ -673,6 +731,7 @@ class CodexRepository(
     }
 
     suspend fun terminateBackgroundTerminal(serverId: String, threadId: String, processId: String) {
+        checkWritable(serverId, threadId)
         require(processId.isNotBlank()) { appText(R.string.label_background_process_id_required) }
         check(api(serverId).terminateBackgroundTerminal(threadId, processId)) {
             appText(R.string.label_command_ended_or_could_not_be_terminated)
@@ -689,6 +748,11 @@ class CodexRepository(
     }
 
     suspend fun forkConversation(serverId: String, threadId: String, lastTurnId: String? = null): String {
+        readers[ConversationKey(serverId, threadId)]?.let { reader ->
+            require(reader.value.history.turns.any { it.id == lastTurnId && it.status == ConversationTurnStatus.COMPLETED }) {
+                appText(R.string.label_read_only_conversation)
+            }
+        }
         val snapshot = ProtocolMapper.threadMetadata(api(serverId).forkThread(threadId, lastTurnId))
         conversations[ConversationKey(serverId, snapshot.summary.id)] =
             MutableStateFlow(snapshot.toConversationState(awaitServer(serverId)))
@@ -697,6 +761,7 @@ class CodexRepository(
     }
 
     suspend fun renameConversation(serverId: String, threadId: String, name: String) {
+        checkWritable(serverId, threadId)
         val normalized = name.trim()
         require(normalized.isNotEmpty()) { appText(R.string.label_enter_a_conversation_name) }
         api(serverId).request(
@@ -711,6 +776,7 @@ class CodexRepository(
     }
 
     suspend fun archiveConversation(serverId: String, threadId: String) {
+        checkWritable(serverId, threadId)
         api(serverId).request(
             StableRpcMethod.THREAD_ARCHIVE,
             buildJsonObject { put("threadId", threadId) },
@@ -725,6 +791,7 @@ class CodexRepository(
     }
 
     suspend fun unarchiveConversation(serverId: String, threadId: String) {
+        checkWritable(serverId, threadId)
         api(serverId).request(
             StableRpcMethod.THREAD_UNARCHIVE,
             buildJsonObject { put("threadId", threadId) },
@@ -733,6 +800,7 @@ class CodexRepository(
     }
 
     suspend fun deleteConversation(serverId: String, threadId: String) {
+        checkWritable(serverId, threadId)
         api(serverId).request(
             StableRpcMethod.THREAD_DELETE,
             buildJsonObject { put("threadId", threadId) },
@@ -748,6 +816,7 @@ class CodexRepository(
     }
 
     suspend fun compactConversation(serverId: String, threadId: String) {
+        checkWritable(serverId, threadId)
         api(serverId).request(
             StableRpcMethod.THREAD_COMPACT,
             buildJsonObject { put("threadId", threadId) },
@@ -769,6 +838,7 @@ class CodexRepository(
         target: ReviewTarget,
         delivery: ReviewDelivery,
     ): String {
+        checkWritable(serverId, threadId)
         val response = api(serverId).review(threadId, target, delivery)
         return response.requiredString("reviewThreadId")
     }
@@ -794,6 +864,7 @@ class CodexRepository(
         status: ThreadGoalStatus = ThreadGoalStatus.ACTIVE,
         tokenBudget: Long? = null,
     ): ThreadGoal {
+        checkWritable(serverId, threadId)
         require(objective.isNotBlank()) { appText(R.string.label_enter_a_goal) }
         val targetApi = api(serverId)
         val key = ConversationKey(serverId, threadId)
@@ -814,6 +885,7 @@ class CodexRepository(
     }
 
     suspend fun clearGoal(serverId: String, threadId: String) {
+        checkWritable(serverId, threadId)
         val targetApi = api(serverId)
         val key = ConversationKey(serverId, threadId)
         val revisions = goalRevisions.computeIfAbsent(key) { AtomicLong() }
@@ -1158,6 +1230,15 @@ class CodexRepository(
                     if (error !is SocketTimeoutException) diagnostics.warning("restore_failed", error)
                     cancelBackgroundTerminalRefresh(key, backgroundRefresh)
                     pendingResumeGoalSnapshots.remove(key)
+                    if (error.isActiveWriterConflict()) {
+                        // The foreground observer switches to reading without another resume RPC.
+                        conversations.remove(key, state)
+                        removePendingItemUpdates(key)
+                        runtimeQueueRefreshes.remove(key)?.revision?.incrementAndGet()
+                        state.updateState { it.asExternalReader() }
+                        diagnostics.restoreCompleted += 1
+                        return@forEach
+                    }
                     state.updateState {
                         it.copy(
                             activeItemKeys = emptySet(),
@@ -1486,8 +1567,13 @@ class CodexRepository(
     private fun requireConversation(serverId: String, threadId: String): MutableStateFlow<ConversationState> =
         conversations[ConversationKey(serverId, threadId)] ?: error(appText(R.string.label_conversation_not_open))
 
+    internal fun invalidateUnfinishedDetails(serverId: String, threadId: String, turnId: String) {
+        readers[ConversationKey(serverId, threadId)]?.invalidateUnfinishedDetails(turnId)
+    }
+
     suspend fun loadConversationTurnDetails(serverId: String, threadId: String, turnId: String) {
-        requireConversation(serverId, threadId).loadTurnDetails(turnId) {
+        val state = readers[ConversationKey(serverId, threadId)] ?: requireConversation(serverId, threadId)
+        state.loadCurrentTurnDetails(turnId) {
             loadAllTurnItems(api(serverId), threadId, turnId)
         }
     }
@@ -1543,7 +1629,7 @@ class CodexRepository(
             completeConversationRefresh(key, state, buffer) { current ->
                 current.copy(errorMessage = error.toUserFacingError(appText(R.string.label_could_not_refresh_conversation)))
             }
-            if (failOnError) throw error
+            if (failOnError || error.isActiveWriterConflict()) throw error
         }
     }
 
@@ -1837,6 +1923,7 @@ class CodexRepository(
         key: String,
         result: JsonObject,
     ) {
+        checkWritable(serverId, threadId)
         val route = pendingRequestRoutes[key] ?: error(appText(R.string.label_request_expired))
         check(route.threadId == threadId) { appText(R.string.label_request_belongs_to_another_conversation) }
         val connection = connections.current(serverId)?.connection ?: error(appText(R.string.label_server_not_connected))
@@ -1925,7 +2012,7 @@ class CodexRepository(
         is PendingServerRequest.Permissions -> appText(R.string.label_permission_request_pending)
     }
 
-    private data class ConversationKey(val serverId: String, val threadId: String)
+    internal data class ConversationKey(val serverId: String, val threadId: String)
 
     private data class ItemRoute(
         val serverId: String,

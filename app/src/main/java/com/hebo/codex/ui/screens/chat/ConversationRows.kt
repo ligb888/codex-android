@@ -1,10 +1,38 @@
 package com.hebo.codex.ui.screens.chat
 
+import com.hebo.codex.domain.TurnEndTime
 import com.hebo.codex.domain.AgentMessagePhase
 import com.hebo.codex.domain.ConversationItem
+import com.hebo.codex.domain.ConversationState
 import com.hebo.codex.domain.ConversationTurn
+import com.hebo.codex.domain.ConversationTurnStatus
+import com.hebo.codex.domain.key
 import com.hebo.codex.domain.isAsyncQuestion
 import com.hebo.codex.domain.TurnDetailsState
+
+internal enum class TurnActivityIndicator { WORKING, ANSWERING }
+
+// Presentation only. An external writer can leave an unfinished record after a crash.
+internal fun ConversationState.activityIndicator(
+    turnId: String,
+    connected: Boolean,
+    syncFailed: Boolean,
+): TurnActivityIndicator? {
+    if (!connected || pendingRequests.isNotEmpty()) return null
+    val turn = history.turns.lastOrNull() ?: return null
+    if (turn.id != turnId || turn.error != null) return null
+    if (externalReadOnly) {
+        if (syncFailed) return null
+        val unfinished = turn.status == ConversationTurnStatus.IN_PROGRESS ||
+            (turn.status == ConversationTurnStatus.INTERRUPTED && turn.endTime == TurnEndTime.UNSET)
+        return if (unfinished) TurnActivityIndicator.WORKING else null
+    }
+    if (!isRunning || activeTurnId != turnId || turn.status != ConversationTurnStatus.IN_PROGRESS) return null
+    val answering = turn.items.any {
+        it is ConversationItem.AgentMessage && it.key in activeItemKeys && it.startsFinalAnswer()
+    }
+    return if (answering) TurnActivityIndicator.ANSWERING else TurnActivityIndicator.WORKING
+}
 
 internal sealed interface ConversationRow {
     val key: String

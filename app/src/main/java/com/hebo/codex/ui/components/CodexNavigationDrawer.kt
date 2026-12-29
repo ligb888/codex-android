@@ -124,6 +124,7 @@ fun CodexNavigationDrawer(
     recentThreads: List<ThreadSummary>,
     drafts: List<DraftSummary>,
     threadAttention: Map<String, ThreadAttentionState>,
+    readOnlyThreadIds: Set<String>,
     searchTerm: String,
     showArchived: Boolean,
     isLoading: Boolean,
@@ -167,6 +168,7 @@ fun CodexNavigationDrawer(
             recentThreads = recentThreads,
             drafts = drafts,
             threadAttention = threadAttention,
+            readOnlyThreadIds = readOnlyThreadIds,
             searchTerm = searchTerm,
             showArchived = showArchived,
             isLoading = isLoading,
@@ -242,6 +244,7 @@ private fun ColumnScope.DrawerContent(
     recentThreads: List<ThreadSummary>,
     drafts: List<DraftSummary>,
     threadAttention: Map<String, ThreadAttentionState>,
+    readOnlyThreadIds: Set<String>,
     searchTerm: String,
     showArchived: Boolean,
     isLoading: Boolean,
@@ -574,6 +577,7 @@ private fun ColumnScope.DrawerContent(
 
     selectedThread?.let { thread ->
         ThreadActionsDialog(
+            readOnly = thread.threadId in readOnlyThreadIds,
             threadId = thread.threadId,
             title = thread.title,
             archived = thread.archived,
@@ -1135,6 +1139,7 @@ private fun DrawerEmptyMessage(text: String) {
 
 @Composable
 private fun ThreadActionsDialog(
+    readOnly: Boolean,
     threadId: String,
     title: String,
     archived: Boolean,
@@ -1161,6 +1166,20 @@ private fun ThreadActionsDialog(
             },
             dismissButton = {
                 TextButton(onClick = { confirmDiscardDraft = false }) { Text(stringResource(R.string.label_cancel)) }
+            },
+        )
+    } else if (readOnly) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(stringResource(R.string.label_read_only_conversation)) },
+            text = { Text(stringResource(R.string.reader_fork_hint)) },
+            confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.label_close)) } },
+            dismissButton = {
+                if (onDiscardDraft != null) {
+                    TextButton(onClick = { confirmDiscardDraft = true }) {
+                        Text(stringResource(R.string.label_discard_draft_alt))
+                    }
+                }
             },
         )
     } else if (confirmDelete) {

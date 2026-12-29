@@ -255,12 +255,13 @@ data class ConversationState(
     val agentNickname: String? = null,
     val agentRole: String? = null,
     val canAcceptDirectInput: Boolean? = null,
+    val externalReadOnly: Boolean = false,
 ) {
     val items: List<ConversationItem>
         get() = history.items
 
     val isViewOnly: Boolean
-        get() = canAcceptDirectInput == false
+        get() = externalReadOnly || canAcceptDirectInput == false
 }
 
 data class BackgroundTerminal(
@@ -286,7 +287,10 @@ data class ConversationTurn(
     val items: List<ConversationItem> = emptyList(),
     val detailsState: TurnDetailsState = TurnDetailsState.Loaded,
     val error: UserFacingError? = null,
+    val endTime: TurnEndTime = TurnEndTime.UNKNOWN,
 )
+
+enum class TurnEndTime { UNKNOWN, UNSET, RECORDED }
 
 sealed interface TurnDetailsState {
     data object Unloaded : TurnDetailsState

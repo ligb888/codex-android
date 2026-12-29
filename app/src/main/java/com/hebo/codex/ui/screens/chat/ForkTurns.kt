@@ -5,6 +5,7 @@ import com.hebo.codex.appText
 
 import com.hebo.codex.domain.ConversationItem
 import com.hebo.codex.domain.ConversationTurn
+import com.hebo.codex.domain.ConversationTurnStatus
 import com.hebo.codex.domain.UserMessagePart
 
 internal data class ForkTurn(
@@ -16,7 +17,9 @@ internal data class ForkTurn(
 internal fun buildForkTurns(
     turns: List<ConversationTurn>,
     activeTurnId: String?,
+    completedOnly: Boolean = false,
 ): List<ForkTurn> = turns
+    .filter { !completedOnly || it.status == ConversationTurnStatus.COMPLETED }
     .filter { it.id != "pending" && it.id != activeTurnId }
     .map { turn ->
         val input = turn.items

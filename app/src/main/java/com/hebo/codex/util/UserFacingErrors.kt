@@ -15,10 +15,13 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
+internal fun Throwable.isActiveWriterConflict(): Boolean =
+    this is RpcException && code == -32600 && message.contains("already has an active writer", ignoreCase = true)
+
 fun Throwable.toUserFacingError(defaultSummary: String = appText(R.string.label_action_failed)): UserFacingError = when (this) {
     is IllegalArgumentException -> UserFacingError(message ?: defaultSummary)
     is RpcException -> UserFacingError(
-        summary = if (code == -32600 && message.contains("already has an active writer", ignoreCase = true)) {
+        summary = if (isActiveWriterConflict()) {
             appText(R.string.label_another_client_is_using_this_conversation_release_it_there)
         } else when (code) {
             -32601 -> appText(R.string.label_this_server_does_not_support_this_action)

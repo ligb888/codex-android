@@ -1399,6 +1399,7 @@
     <string name="label_what_would_you_like_to_do">"今天想处理什么？"</string>
     <string name="label_withdrawal_unconfirmed_refresh_the_queue_first">"撤回结果未确认，请刷新队列后再操作"</string>
     <string name="label_working">"正在处理"</string>
+    <string name="label_answering">"正在回答…"</string>
     <string name="label_working_alt">"处理中…"</string>
     <string name="label_working_directory_override_optional">"工作目录覆盖，可留空"</string>
     <string name="label_write">"写入"</string>
@@ -1420,4 +1421,14 @@
     <string name="dark_mode">深色</string>
     <string name="task_preferences">会记住这台服务器的模型和思考深度，用于下次新建任务。</string>
     <string name="effort_auto">默认深度</string>
+    <string name="reader_title">当前仅可查看</string>
+    <string name="reader_sync">消息会自动更新</string>
+    <string name="reader_retry">消息更新失败，正在自动重试…</string>
+    <string name="reader_resume">在此继续</string>
+    <string name="reader_restoring">正在尝试继续会话…</string>
+    <string name="reader_busy">请先在另一端退出此会话，再试一次</string>
+    <string name="reader_offline">连接已断开</string>
+    <string name="reader_offline_hint">重新连接后会自动更新消息</string>
+    <string name="reader_fork_hint">如需另开会话，请在已完成的回答下方选择“从这里继续”。</string>
+    <string name="reader_unconfirmed">尚未确认完成</string>
 </resources>
